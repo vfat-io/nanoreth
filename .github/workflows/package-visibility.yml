@@ -1,5 +1,5 @@
-# Make the existing container package public so anonymous pulls work.
-# Does not build or push an image.
+# See whether a package published from this public repository is public.
+# Pushes and then deletes a one-layer probe. Does not touch nanoreth.
 
 name: package visibility
 
@@ -10,82 +10,49 @@ permissions:
   packages: write
 
 jobs:
-  publish:
-    name: set container package public
+  probe:
+    name: probe package visibility
     runs-on: ubuntu-24.04
     steps:
-      - name: Read package and set visibility public
+      - name: Publish and read a probe package
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+          mkdir -p /tmp/probe
+          cat > /tmp/probe/Dockerfile <<'EOF'
+          FROM alpine:3.20
+          LABEL org.opencontainers.image.source=https://github.com/vfat-io/nanoreth
+          EOF
+          docker build --tag ghcr.io/vfat-io/nanoreth-visibility-probe:once /tmp/probe
+          docker push ghcr.io/vfat-io/nanoreth-visibility-probe:once
           python3 - <<'PY'
           import json, os, urllib.request
           token = os.environ["GH_TOKEN"]
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28",
-          }
-          def call(method, url, body=None, accept=None):
-              data = None if body is None else json.dumps(body).encode()
-              req = urllib.request.Request(url, data=data, method=method)
-              for key, value in headers.items():
-                  req.add_header(key, value)
-              if accept:
-                  req.remove_header("Accept")
-                  req.add_header("Accept", accept)
-              try:
-                  with urllib.request.urlopen(req) as resp:
-                      raw = resp.read().decode()
-                      return resp.status, raw
-              except urllib.error.HTTPError as exc:
-                  return exc.code, exc.read().decode()
-          urls = [
-              "https://api.github.com/orgs/vfat-io/packages/container/nanoreth",
-              "https://api.github.com/orgs/vfat-io/packages?package_type=container&per_page=100",
-          ]
-          for url in urls:
-              status, raw = call("GET", url)
-              print("GET", status, url.split("?", 1)[0])
-              try:
-                  payload = json.loads(raw)
-              except json.JSONDecodeError:
-                  print(raw[:300])
-                  continue
-              items = payload if isinstance(payload, list) else [payload]
-              for item in items:
-                  if not isinstance(item, dict):
-                      print(item)
-                      continue
-                  repo = item.get("repository") or {}
-                  print(json.dumps({
-                      "name": item.get("name"),
-                      "visibility": item.get("visibility"),
-                      "message": item.get("message"),
-                      "status": item.get("status"),
-                      "html_url": item.get("html_url"),
-                      "repo": repo.get("full_name") if isinstance(repo, dict) else None,
-                  }))
-          status, raw = call(
-              "PATCH",
-              "https://api.github.com/orgs/vfat-io/packages/container/nanoreth",
-              {"visibility": "public"},
-              "application/vnd.github.package-deletes-preview+json",
+          url = "https://api.github.com/orgs/vfat-io/packages/container/nanoreth-visibility-probe"
+          req = urllib.request.Request(url)
+          req.add_header("Authorization", f"Bearer {token}")
+          req.add_header("Accept", "application/vnd.github+json")
+          req.add_header("X-GitHub-Api-Version", "2022-11-28")
+          with urllib.request.urlopen(req) as resp:
+              payload = json.loads(resp.read().decode())
+          repo = payload.get("repository") or {}
+          print(json.dumps({
+              "name": payload.get("name"),
+              "visibility": payload.get("visibility"),
+              "repo": repo.get("full_name") if isinstance(repo, dict) else None,
+          }))
+          anon = urllib.request.Request(
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:vfat-io/nanoreth-visibility-probe:pull"
           )
-          print("PATCH", status)
           try:
-              payload = json.loads(raw)
-              repo = payload.get("repository") or {}
-              print(json.dumps({
-                  "name": payload.get("name"),
-                  "visibility": payload.get("visibility"),
-                  "message": payload.get("message"),
-                  "status": payload.get("status"),
-                  "repo": repo.get("full_name") if isinstance(repo, dict) else None,
-              }))
-          except json.JSONDecodeError:
-              print(raw[:300])
-          if status != 200:
-              raise SystemExit(1)
+              with urllib.request.urlopen(anon) as resp:
+                  print("anonymous_token", resp.status)
+          except urllib.error.HTTPError as exc:
+              print("anonymous_token", exc.code)
           PY
+          gh api --method DELETE \
+            -H "Accept: application/vnd.github+json" \
+            /orgs/vfat-io/packages/container/nanoreth-visibility-probe
+          echo "probe package deleted"
