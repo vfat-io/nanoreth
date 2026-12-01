@@ -1,5 +1,4 @@
-# See whether a package published from this public repository is public.
-# Pushes and then deletes a one-layer probe. Does not touch nanoreth.
+# Confirm the published image banner and node flags. Does not push an image.
 
 name: package visibility
 
@@ -7,52 +6,21 @@ on:
   workflow_dispatch:
 
 permissions:
-  packages: write
+  packages: read
 
 jobs:
-  probe:
-    name: probe package visibility
+  check:
+    name: check published image
     runs-on: ubuntu-24.04
     steps:
-      - name: Publish and read a probe package
+      - name: Inspect banner and flags
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
-          mkdir -p /tmp/probe
-          cat > /tmp/probe/Dockerfile <<'EOF'
-          FROM alpine:3.20
-          LABEL org.opencontainers.image.source=https://github.com/vfat-io/nanoreth
-          EOF
-          docker build --tag ghcr.io/vfat-io/nanoreth-visibility-probe:once /tmp/probe
-          docker push ghcr.io/vfat-io/nanoreth-visibility-probe:once
-          python3 - <<'PY'
-          import json, os, urllib.request
-          token = os.environ["GH_TOKEN"]
-          url = "https://api.github.com/orgs/vfat-io/packages/container/nanoreth-visibility-probe"
-          req = urllib.request.Request(url)
-          req.add_header("Authorization", f"Bearer {token}")
-          req.add_header("Accept", "application/vnd.github+json")
-          req.add_header("X-GitHub-Api-Version", "2022-11-28")
-          with urllib.request.urlopen(req) as resp:
-              payload = json.loads(resp.read().decode())
-          repo = payload.get("repository") or {}
-          print(json.dumps({
-              "name": payload.get("name"),
-              "visibility": payload.get("visibility"),
-              "repo": repo.get("full_name") if isinstance(repo, dict) else None,
-          }))
-          anon = urllib.request.Request(
-              "https://ghcr.io/token?service=ghcr.io&scope=repository:vfat-io/nanoreth-visibility-probe:pull"
-          )
-          try:
-              with urllib.request.urlopen(anon) as resp:
-                  print("anonymous_token", resp.status)
-          except urllib.error.HTTPError as exc:
-              print("anonymous_token", exc.code)
-          PY
-          gh api --method DELETE \
-            -H "Accept: application/vnd.github+json" \
-            /orgs/vfat-io/packages/container/nanoreth-visibility-probe
-          echo "probe package deleted"
+          image=ghcr.io/vfat-io/nanoreth:nb-20261130-2-fcu-retry
+          docker buildx imagetools inspect "$image"
+          docker pull "$image"
+          docker run --rm --entrypoint reth-hl "$image" --version
+          docker run --rm "$image" node --help | grep -n forward-read-precompiles
