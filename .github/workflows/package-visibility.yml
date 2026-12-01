@@ -1,0 +1,26 @@
+# Make the existing container package public so anonymous pulls work.
+# Does not build or push an image.
+
+name: package visibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  packages: write
+
+jobs:
+  publish:
+    name: set container package public
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set visibility public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --method PATCH \
+            -H "Accept: application/vnd.github+json" \
+            /orgs/vfat-io/packages/container/nanoreth \
+            -f visibility=public \
+            --jq .visibility
