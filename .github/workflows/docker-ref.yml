@@ -1,0 +1,65 @@
+# Build one commit and push a single amd64 image tag. Does not move `latest`.
+
+name: docker ref
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Full commit SHA to build
+        required: true
+        type: string
+      tag:
+        description: Image tag to push, without a registry host
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: build and push one tag
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check inputs
+        env:
+          BUILD_REF: ${{ inputs.ref }}
+          BUILD_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$BUILD_REF" in
+            *[!0-9a-f]*|'' ) echo "ref must be a hex sha" >&2; exit 1 ;;
+          esac
+          if [ "${#BUILD_REF}" -lt 7 ] || [ "${#BUILD_REF}" -gt 40 ]; then
+            echo "ref length is invalid" >&2
+            exit 1
+          fi
+          case "$BUILD_TAG" in
+            *[!A-Za-z0-9_.-]*|'' ) echo "tag has unsupported characters" >&2; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Log in to ghcr
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      - name: Build and push
+        env:
+          BUILD_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          docker buildx create --use --name builder
+          docker buildx build --file ./Dockerfile . \
+            --platform linux/amd64 \
+            --tag "ghcr.io/vfat-io/nanoreth:${BUILD_TAG}" \
+            --build-arg BUILD_PROFILE=maxperf \
+            --build-arg FEATURES="jemalloc,asm-keccak" \
+            --build-arg ENABLE_JIT=false \
+            --provenance=false \
+            --push
