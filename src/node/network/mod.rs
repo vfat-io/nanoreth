@@ -167,7 +167,7 @@ impl HlNetworkBuilder {
     pub fn network_config<Node>(
         self,
         ctx: &BuilderContext<Node>,
-        fcu_trigger_rx: oneshot::Receiver<ForkchoiceState>,
+        mut fcu_trigger_rx: mpsc::UnboundedReceiver<ForkchoiceState>,
     ) -> eyre::Result<NetworkConfig<Node::Provider, HlNetworkPrimitives>>
     where
         Node: FullNodeTypes<Types = HlNode>,
@@ -189,19 +189,29 @@ impl HlNetworkBuilder {
                 .await
                 .unwrap();
 
-            // If a block source provided a target hash, send an initial forkchoice
-            // update to the engine to trigger the pipeline. This is needed because
-            // the pseudo peer's NewBlock announcements via the network layer don't
-            // reliably generate forkchoice updates on this post-merge chain.
-            if let Ok(state) = fcu_trigger_rx.await {
-                info!(
-                    target: "reth::cli",
-                    head = %state.head_block_hash,
-                    finalized = %state.finalized_block_hash,
-                    "Sending initial forkchoice update to trigger pipeline"
-                );
-                let _ = engine.fork_choice_updated(state, None).await;
-            }
+            // The pseudo peer's NewBlock announcements do not reliably generate
+            // forkchoice updates on this post-merge chain. Apply every state the
+            // block source queues, including one that arrives only after an
+            // earlier tip listing failed. Import starts immediately so a missed
+            // first listing cannot leave it waiting on a oneshot that never fires.
+            let fcu_engine = engine.clone();
+            tokio::spawn(async move {
+                while let Some(state) = fcu_trigger_rx.recv().await {
+                    info!(
+                        target: "reth::cli",
+                        head = %state.head_block_hash,
+                        finalized = %state.finalized_block_hash,
+                        "Sending forkchoice update from block source"
+                    );
+                    if let Err(e) = fcu_engine.fork_choice_updated(state, None).await {
+                        warn!(
+                            target: "reth::cli",
+                            %e,
+                            "Failed to send forkchoice update from block source"
+                        );
+                    }
+                }
+            });
 
             ImportService::new(consensus, engine, from_network, to_network).await.unwrap();
         });
@@ -260,7 +270,7 @@ where
     ) -> eyre::Result<Self::Network> {
         let block_source_config = self.block_source_config.clone();
         let debug_cutoff_height = self.debug_cutoff_height;
-        let (fcu_trigger_tx, fcu_trigger_rx) = oneshot::channel();
+        let (fcu_trigger_tx, fcu_trigger_rx) = mpsc::unbounded_channel();
         let handle = start_network_without_txpool(
             ctx,
             NetworkManager::builder(self.network_config(ctx, fcu_trigger_rx)?).await?,
@@ -296,62 +306,81 @@ where
                     )
                     .await;
 
-                // Read the latest block and send its hash to trigger the pipeline
-                // via a direct forkchoice update. This must happen before
-                // start_pseudo_peer (which never returns).
-                // get_by_number auto-indexes the block's hash AND parent hash.
-                // `--debug-cutoff-height` bounds the sync target as well as the poller, so a
-                // capped run backfills to that height instead of chasing the real tip.
-                let latest = block_store
-                    .find_latest_block_number()
-                    .await
-                    .map(|latest| debug_cutoff_height.map_or(latest, |cutoff| latest.min(cutoff)));
-                if let Some(latest) = latest {
-                    match block_store.get_by_number(latest).await {
-                        Ok(block) => {
-                            let head_block_hash = block.hash();
-                            let finalized_block_hash = match finalization_policy.finalized_number(
-                                latest,
-                                persisted_finalized.map(|block| block.number),
-                            ) {
-                                Some(finalized_number) if finalized_number == latest => {
-                                    head_block_hash
-                                }
-                                // Prefer the source's hash so a persisted block that a source
-                                // reorg orphaned is not handed back as finalized.
-                                Some(finalized_number) => {
-                                    match block_store.get_by_number(finalized_number).await {
-                                        Ok(block) => block.hash(),
-                                        Err(_) => persisted_finalized
-                                            .filter(|block| block.number == finalized_number)
-                                            .map(|block| block.hash)
-                                            .unwrap_or_default(),
+                // Keep polling the tip. A failed S3 listing used to skip the only
+                // forkchoice update, and block import then waited for a oneshot
+                // that was never sent. Retries run beside the pseudo peer, which
+                // does not return. `--debug-cutoff-height` still bounds the target.
+                let fcu_block_store = Arc::clone(&block_store);
+                tokio::spawn(async move {
+                    let mut last_sent = None;
+                    let polling_interval =
+                        fcu_block_store.polling_interval().max(std::time::Duration::from_secs(1));
+                    loop {
+                        let latest =
+                            fcu_block_store.find_latest_block_number().await.map(|latest| {
+                                debug_cutoff_height.map_or(latest, |cutoff| latest.min(cutoff))
+                            });
+                        if let Some(latest) = latest
+                            && last_sent != Some(latest)
+                        {
+                            match fcu_block_store.get_by_number(latest).await {
+                                Ok(block) => {
+                                    let head_block_hash = block.hash();
+                                    let finalized_block_hash = match finalization_policy
+                                        .finalized_number(
+                                            latest,
+                                            persisted_finalized.map(|block| block.number),
+                                        ) {
+                                        Some(finalized_number) if finalized_number == latest => {
+                                            head_block_hash
+                                        }
+                                        // Prefer the source's hash so a persisted block that a
+                                        // source reorg orphaned is not handed back as finalized.
+                                        Some(finalized_number) => {
+                                            match fcu_block_store
+                                                .get_by_number(finalized_number)
+                                                .await
+                                            {
+                                                Ok(block) => block.hash(),
+                                                Err(_) => persisted_finalized
+                                                    .filter(|block| {
+                                                        block.number == finalized_number
+                                                    })
+                                                    .map(|block| block.hash)
+                                                    .unwrap_or_default(),
+                                            }
+                                        }
+                                        None => B256::ZERO,
+                                    };
+                                    let state = ForkchoiceState {
+                                        head_block_hash,
+                                        safe_block_hash: finalized_block_hash,
+                                        finalized_block_hash,
+                                    };
+                                    info!(
+                                        target: "reth::cli",
+                                        number = %latest,
+                                        hash = %head_block_hash,
+                                        "Queueing forkchoice trigger from block source"
+                                    );
+                                    if fcu_trigger_tx.send(state).is_err() {
+                                        break;
                                     }
+                                    last_sent = Some(latest);
                                 }
-                                None => B256::ZERO,
-                            };
-                            let state = ForkchoiceState {
-                                head_block_hash,
-                                safe_block_hash: finalized_block_hash,
-                                finalized_block_hash,
-                            };
-                            info!(
-                                target: "reth::cli",
-                                number = %latest,
-                                hash = %head_block_hash,
-                                "Sending forkchoice trigger from block source"
-                            );
-                            let _ = fcu_trigger_tx.send(state);
+                                Err(e) => {
+                                    info!(
+                                        target: "reth::cli",
+                                        number = %latest,
+                                        %e,
+                                        "Failed to read latest block for forkchoice trigger"
+                                    );
+                                }
+                            }
                         }
-                        Err(e) => {
-                            info!(
-                                target: "reth::cli",
-                                %e,
-                                "Failed to read latest block for forkchoice trigger"
-                            );
-                        }
+                        tokio::time::sleep(polling_interval).await;
                     }
-                }
+                });
 
                 start_pseudo_peer(
                     chain_spec.clone(),
