@@ -57,6 +57,8 @@ jobs:
                   payload = json.loads(raw)
               except json.JSONDecodeError:
                   return ""
+              if not isinstance(payload, dict):
+                  return ""
               message = payload.get("message") or ""
               return str(message).replace("\n", " ")[:120]
 
