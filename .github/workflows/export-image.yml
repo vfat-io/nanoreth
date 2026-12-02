@@ -1,0 +1,38 @@
+# Save one already-published amd64 image as a short-lived archive.
+# Does not build, tag, or push.
+
+name: export image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  export:
+    name: save one image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Log in to ghcr
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      - name: Save image
+        run: |
+          set -euo pipefail
+          ref=ghcr.io/vfat-io/nanoreth@sha256:c1d5cde17277b699fdaa0b207c1a59e41401550d28a32f478c4d985f36af7177
+          docker pull "$ref"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          id="$(docker image inspect --format '{{.Id}}' "$ref")"
+          printf '%s\n' "$id" | tee "$GITHUB_WORKSPACE/out/image-id.txt"
+          docker save "$id" | gzip -1 > "$GITHUB_WORKSPACE/out/image.tar.gz"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nanoreth-image
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
